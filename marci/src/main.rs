@@ -193,6 +193,37 @@ pub async fn query_by_ip(ip: &EndpointInfo) -> Option<IpDetails> {
     None
 }
 
+/// Record the client version reported by a peer.
+///
+/// This must run on every successful identify, not just the first one: nodes
+/// upgrade in place, and `peer.online.{peer_id}` otherwise keeps the version
+/// the peer ran when it was first seen until the key expires (60 days by
+/// default). Refreshing only the TTL makes the dashboard report stale
+/// versions indefinitely.
+async fn record_online_version(
+    con: &mut redis::aio::MultiplexedConnection,
+    peer_id: &str,
+    version: &str,
+    is_ex: bool,
+    timeout: u64,
+) -> Result<(), redis::RedisError> {
+    let online_key = format!(online_peer_key_format!(), peer_id);
+    let online2_key = format!(online2_peer_key_format!(), peer_id);
+    if con.exists::<_, bool>(&online_key).await? {
+        // Keep the key name (and therefore its existing semantics) but refresh
+        // both the stored version and its TTL.
+        con.set_ex::<_, _, ()>(&online_key, version, timeout)
+            .await?;
+    } else if is_ex {
+        con.set_ex::<_, _, ()>(online2_key, version, timeout)
+            .await?;
+    } else {
+        con.set_ex::<_, _, ()>(&online_key, version, timeout)
+            .await?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env::set_var("RUST_LOG", "info");
@@ -358,17 +389,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             Some(msg) = online_rx.recv() => {
                 let peer: PeerInfo = msg;
-                let online_key = format!(online_peer_key_format!(), peer.info.peer_id);
-                let online2_key = format!(online2_peer_key_format!(), peer.info.peer_id);
                 let unknown_key = format!(unknown_peer_key_format!(), peer.info.peer_id);
                 let last_seen_key = format!(peer_seen_key_format!(), peer.info.peer_id);
-                if let Ok(_) = con.get::<String, String>(online_key.clone()).await {
-                    con.expire::<String, usize>(online_key.clone(), ckb_node_default_timeout.try_into().unwrap()).await?;
-                } else if peer.is_ex {
-                    con.set_ex::<_, _, ()>(online2_key.clone(), peer.version.clone(), ckb_node_default_timeout).await?;
-                } else {
-                    con.set_ex::<_, _, ()>(online_key.clone(), peer.version.clone(), ckb_node_default_timeout).await?;
-                }
+                record_online_version(
+                    &mut con,
+                    &peer.info.peer_id,
+                    &peer.version,
+                    peer.is_ex,
+                    ckb_node_default_timeout,
+                )
+                .await?;
                 if let Some(addr) = peer.info.addresses.first() {
                     con.set_ex::<_, _, ()>(format!(online_ip_key_format!(), peer.info.peer_id), serde_json::to_string(&addr).unwrap_or_default(), ckb_node_default_timeout).await?;
                     if let Some(ip) = query_by_ip(addr).await {
@@ -469,5 +499,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 con.set::<String, u64, u64>("service.last_update".to_string(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()).await.unwrap_or_default();
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requires a throwaway Redis, e.g.:
+    ///   docker run --rm -p 127.0.0.1:6390:6379 redis:7-alpine
+    ///   REDIS_TEST_URL=redis://127.0.0.1:6390 cargo test -p marci -- --ignored
+    #[tokio::test]
+    #[ignore = "requires REDIS_TEST_URL pointing at a throwaway Redis"]
+    async fn online_version_is_refreshed_when_peer_reidentifies() {
+        let url = std::env::var("REDIS_TEST_URL").expect("REDIS_TEST_URL must be set");
+        let client = redis::Client::open(url).expect("valid redis url");
+        let mut con = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("redis connection");
+
+        let peer_id = format!("ckb-discovery-test-{}", std::process::id());
+        let online_key = format!(online_peer_key_format!(), peer_id);
+        con.del::<_, ()>(&online_key).await.expect("cleanup");
+
+        record_online_version(&mut con, &peer_id, "0.210.0", false, 600)
+            .await
+            .expect("record first version");
+        let stored: String = con.get(&online_key).await.expect("read first version");
+        assert_eq!(stored, "0.210.0");
+
+        // The same peer reports a new version after an in-place upgrade.
+        record_online_version(&mut con, &peer_id, "0.211.0-rc7", false, 600)
+            .await
+            .expect("record upgraded version");
+        let stored: String = con.get(&online_key).await.expect("read upgraded version");
+        assert_eq!(stored, "0.211.0-rc7");
+
+        con.del::<_, ()>(&online_key).await.expect("cleanup");
     }
 }
