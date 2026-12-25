@@ -1,4 +1,6 @@
 mod model;
+#[cfg(test)]
+mod tests;
 
 use crate::model::{Peer, PeerQueryParams, PeerStatus, QueryParams, ServiceStatus};
 use actix_cors::Cors;
@@ -19,9 +21,15 @@ use tokio::sync::Mutex;
 
 const CACHE_TTL_SECS: u64 = 30;
 
+struct CachedPeer {
+    peer: Peer,
+    // Keep the Redis classification separate from the displayed version.
+    unknown: bool,
+}
+
 struct NetworkCache {
     last_update: SystemTime,
-    peers: Vec<Peer>,
+    peers: Vec<CachedPeer>,
 }
 
 struct ServiceData {
@@ -61,8 +69,8 @@ async fn get_peer_info(
             let longitude: Option<f64> = lat_lon.next().and_then(|s| f64::from_str(s).ok());
             (latitude, longitude)
         }
-            _ => (None, None),
-        };
+        _ => (None, None),
+    };
     let full: Option<bool> = client
         .get(format!("peer_info.{}.full", peer_id))
         .await
@@ -211,13 +219,37 @@ fn network_cache_key(network: CKBNetworkType) -> &'static str {
     }
 }
 
-fn peers_response(peers: Vec<Peer>) -> HttpResponse {
+fn visible_peers<'a>(
+    peers: &'a [CachedPeer],
+    query: &QueryParams,
+    now: SystemTime,
+) -> Vec<&'a Peer> {
+    peers
+        .iter()
+        .filter_map(|entry| {
+            let seen = entry.peer.last_seen?;
+            if seen == UNIX_EPOCH {
+                return None; // Missing Redis timestamps default to zero.
+            }
+            // Marci records last_seen at whole-second precision.
+            let age = now.duration_since(seen).ok()?.as_secs();
+            let minutes = if entry.unknown {
+                query.unknown_offline_timeout
+            } else {
+                query.offline_timeout
+            };
+            (age <= minutes.saturating_mul(60)).then_some(&entry.peer)
+        })
+        .collect()
+}
+
+fn peers_response(peers: &[CachedPeer], query: &QueryParams) -> HttpResponse {
     let mut builder = HttpResponse::Ok();
     builder.insert_header(CacheControl(vec![
         CacheDirective::MaxAge(45u32),
         CacheDirective::MinFresh(30u32),
     ]));
-    builder.json(peers)
+    builder.json(visible_peers(peers, query, SystemTime::now()))
 }
 
 // Define a handler function for the "/peer" endpoint
@@ -256,31 +288,18 @@ async fn peer_handler(
         .unwrap_or_default()
         .as_secs()
         <= CACHE_TTL_SECS;
-    if cache_is_fresh {
-        return peers_response(cache.peers.clone());
+    if !cache_is_fresh {
+        // Cache the complete network snapshot, including empty results.
+        cache.peers = match get_peers(network, &data.client).await {
+            Ok(peers) => peers,
+            Err(e) => {
+                eprintln!("Error getting peers: {}", e);
+                return HttpResponse::InternalServerError().finish();
+            }
+        };
+        cache.last_update = SystemTime::now();
     }
-
-    match get_peers(
-        network,
-        query_params.offline_timeout,
-        query_params.unknown_offline_timeout,
-        &data.client,
-    )
-    .await
-    {
-        Ok(peers) => {
-            // Cache empty results too: refreshing on every empty response
-            // would re-run the full Redis scan per request and defeat
-            // single-flight. A transient empty window is bounded by the TTL.
-            cache.peers = peers.clone();
-            cache.last_update = SystemTime::now();
-            peers_response(peers)
-        }
-        Err(e) => {
-            eprintln!("Error getting peers: {}", e);
-            HttpResponse::InternalServerError().finish()
-        }
-    }
+    peers_response(&cache.peers, &query_params)
 }
 
 async fn last_update_handler(data: Data<ServiceData>) -> impl Responder {
@@ -323,10 +342,8 @@ async fn last_update(
 
 async fn get_peers(
     network: CKBNetworkType,
-    _offline_min: u64,
-    _unknown_offline_min: u64,
     client: &Mutex<redis::aio::MultiplexedConnection>,
-) -> Result<Vec<Peer>, redis::RedisError> {
+) -> Result<Vec<CachedPeer>, redis::RedisError> {
     let mut client = client.lock().await;
     let keys: Vec<String> = match network {
         CKBNetworkType::Mirana => {
@@ -355,31 +372,26 @@ async fn get_peers(
     let unknown_peers = keys_to_peer_ids(&unknown_keys);
 
     let mut peers = Vec::new();
+    let version_re = Regex::new(r"^(.*?)[^0-9.].*$").expect("valid version regex");
 
     for (index, peer_id) in peer_ids.into_iter().enumerate() {
-        if !online_peers.contains(&peer_id)
-            && !online2_peers.contains(&peer_id)
-            && !unknown_peers.contains(&peer_id)
-        {
-            continue;
-        }
-        let version: String = if online_peers.contains(&peer_id) {
-            client.get(format!("peer.online.{}", peer_id)).await?
+        let (version, unknown): (String, bool) = if online_peers.contains(&peer_id) {
+            (client.get(format!("peer.online.{}", peer_id)).await?, false)
         } else if online2_peers.contains(&peer_id) {
-            client.get(format!("peer.online2.{}", peer_id)).await?
+            (
+                client.get(format!("peer.online2.{}", peer_id)).await?,
+                false,
+            )
+        } else if unknown_peers.contains(&peer_id) {
+            (String::new(), true)
         } else {
-            String::default()
+            continue;
         };
 
-        let version_short = if !online_peers.contains(&peer_id) && !online2_peers.contains(&peer_id)
-        {
+        let version_short = if unknown {
             "Unknown".to_string()
-        } else if let Ok(regex) = Regex::new(r"^(.*?)[^0-9.].*$") {
-            if let Some(captures) = regex.captures(&version.clone()) {
-                captures[1].to_owned()
-            } else {
-                version.clone()
-            }
+        } else if let Some(captures) = version_re.captures(&version) {
+            captures[1].to_owned()
         } else {
             version.clone()
         };
@@ -416,19 +428,20 @@ async fn get_peers(
             .get(format!("peer_info.{}.last_seen", peer_id))
             .await
             .unwrap_or_default();
-        let last_seen = DateTime::<Utc>::from(UNIX_EPOCH + Duration::from_secs(timestamp)).into();
+        let last_seen = UNIX_EPOCH.checked_add(Duration::from_secs(timestamp));
 
-        peers.push(Peer {
+        let peer = Peer {
             id: index as i32,
             version,
             version_short,
-            last_seen: Some(last_seen),
+            last_seen,
             country,
             city,
             latitude,
             longitude,
             node_type: node_type_from_full(full),
-        });
+        };
+        peers.push(CachedPeer { peer, unknown });
     }
 
     Ok(peers)

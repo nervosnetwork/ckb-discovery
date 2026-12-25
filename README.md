@@ -14,7 +14,20 @@ Think it as a broadcaster and msg channel guider.
 
 ## Exposed
 
-This is a query service provided for the frontend
+The frontend queries `GET /peer` (also available at `/`). For example,
+`/peer?network=main&offline_timeout=10080&unknown_offline_timeout=10080`
+returns mainnet peers seen within the last seven days.
+
+| Query parameter | Applies to | Default in minutes | Environment override |
+| --- | --- | ---: | --- |
+| `offline_timeout` | Identified peers (`online` or `online2`) | 43200 | `MARCI_DEFAULT_TIMEOUT` |
+| `unknown_offline_timeout` | Unknown peers only | 1440 | `MARCI_DEFAULT_UNKNOWN_TIMEOUT` |
+
+The service filters the cached network snapshot for each request. A peer is
+included if its last sighting is at most the specified number of minutes old,
+measured in whole seconds. Zero selects peers seen in the current second.
+Missing or future timestamps are excluded. A longer window cannot restore
+entries that have already expired in Redis.
 
 
 ## How to start
