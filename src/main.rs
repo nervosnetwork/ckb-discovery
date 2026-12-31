@@ -126,16 +126,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pudge_controller = pudge_service.control().to_owned();
 
     let service_tx = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = mirana_service.run() => {
-
-                },
-
-                _ = pudge_service.run() => {
-
-                },
-            }
+        tokio::select! {
+            _ = mirana_service.run() => error!("Mirana P2P service exited"),
+            _ = pudge_service.run() => error!("Pudge P2P service exited"),
         }
     });
 
@@ -190,8 +183,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         panic!("MQTT Context exited, Maybe service not ready...");
     });
 
-    mqtt_tx.await?;
-    service_tx.await?;
-
-    Ok(())
+    tokio::select! {
+        result = mqtt_tx => {
+            result?;
+            Err(std::io::Error::other("MQTT task exited").into())
+        }
+        result = service_tx => {
+            result?;
+            Err(std::io::Error::other("P2P service exited").into())
+        }
+    }
 }
