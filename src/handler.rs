@@ -184,14 +184,18 @@ impl Handler {
                             continue;
                         }
                         let addresses = node.addresses().unpack();
-                        let mut meta = addr_to_node_meta(
-                            &Multiaddr::try_from(addresses.get(0).unwrap().to_vec()).unwrap(),
-                            self.network_type,
-                        );
+                        let Ok(first) = Multiaddr::try_from(addresses[0].to_vec()) else {
+                            debug!("Ignoring discovery node with invalid primary address");
+                            continue;
+                        };
+                        let mut meta = addr_to_node_meta(&first, self.network_type);
                         if addresses.len() > 1 {
                             for address in &addresses[1..] {
-                                let endpoint = Multiaddr::try_from(address.to_vec()).unwrap();
-                                meta.addresses.push(addr_to_endpoint(&endpoint));
+                                if let Ok(endpoint) = Multiaddr::try_from(address.to_vec()) {
+                                    meta.addresses.push(addr_to_endpoint(&endpoint));
+                                } else {
+                                    debug!("Ignoring invalid secondary discovery address");
+                                }
                             }
                         }
                         // filter out loopback addresses
